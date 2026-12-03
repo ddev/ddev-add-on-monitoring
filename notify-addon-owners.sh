@@ -3,7 +3,7 @@
 # This bash script monitors DDEV add-on repositories for disabled test workflows
 # and sends notifications to repository owners when workflows are suspended.
 # Uses GitHub issues for tracking notification history to avoid external state.
-# `./notify-addon-owners.sh --github-token=<token> --dry-run`
+# `./notify-addon-owners.sh --github-token=$(gh auth token) --dry-run`
 #
 # GITHUB_TOKEN requirements:
 #   - Classic token: 'repo' scope (or 'public_repo' for public repos only)
@@ -27,6 +27,8 @@ EXIT_CODE=0
 RATE_LIMIT_REMAINING=5000  # Default to 5000 requests/hour for core API
 SEARCH_RATE_LIMIT_REMAINING=30  # Default to 30 requests/minute for search API
 START_REPO="1"  # Start from the nth repository (1-based index) or a repo name (owner/repo)
+MAX_RATE_LIMIT_RETRIES="${MAX_RATE_LIMIT_RETRIES:-5}"  # Attempts per repo when rate limited, waiting between them
+SECONDARY_RATE_LIMIT_WAIT="${SECONDARY_RATE_LIMIT_WAIT:-60}"  # Seconds to wait on a secondary (non-quota) rate limit
 
 # Report tracking arrays
 REPORT_OK=()
@@ -80,11 +82,11 @@ do
         echo "  --help                   Show this help message"
         echo ""
         echo "Examples:"
-        echo "  $0 --github-token=<token> --dry-run"
-        echo "  $0 --github-token=<token> --org=ddev"
-        echo "  $0 --github-token=<token> --start-repo=50 --dry-run"
-        echo "  $0 --github-token=<token> --start-repo=ddev/ddev-redis --dry-run"
-        echo "  $0 --github-token=<token> --org=myusername --dry-run"
+        echo "  $0 --github-token=\$(gh auth token) --dry-run"
+        echo "  $0 --github-token=\$(gh auth token) --org=ddev"
+        echo "  $0 --github-token=\$(gh auth token) --start-repo=50 --dry-run"
+        echo "  $0 --github-token=\$(gh auth token) --start-repo=ddev/ddev-redis --dry-run"
+        echo "  $0 --github-token=\$(gh auth token) --org=myusername --dry-run"
         echo ""
         echo "Safely providing the token:"
         echo "  There is no GITHUB_TOKEN environment variable fallback, so avoid typing or"
@@ -231,11 +233,9 @@ FOLLOWUP_REMINDER_SUFFIX='Run `curl -fsSL https://ddev.com/s/addon-update-checke
 # Labels applied to notification issues (GitHub creates them automatically if they don't exist yet)
 NOTIFICATION_LABELS="automated-notification,ddev-addon-test"
 
-# Notification-type title markers: phrase (for jq/title matching) and query (for the search API, '+' for spaces)
+# Notification-type title markers, matched against issue titles
 DISABLED_TITLE_PHRASE="DDEV Add-on Test Workflows Suspended"
-DISABLED_TITLE_QUERY="DDEV+Add-on+Test+Workflows+Suspended"
 NO_TESTS_TITLE_PHRASE="DDEV Add-on Missing Test Workflows"
-NO_TESTS_TITLE_QUERY="DDEV+Add-on+Missing+Test+Workflows"
 
 # API wrapper with rate limit handling, respects dry-run mode
 gh_api_safe() {
@@ -483,29 +483,47 @@ close_data=$(jq -n --arg title "$new_title" '{"title": $title, "state": "closed"
     update_rate_limit_from_headers "$temp_headers"
 }
 
-# Search for an open issue whose title contains the given words (joined by '+' for the query).
+# Find an open issue whose title contains title_phrase.
+# Uses the core issues listing rather than the search API: search allows only 30 requests/minute,
+# which stopped runs after a dozen or so repos, while core allows 5000/hour.
 # Prints the issue number on stdout (empty if none found). Returns 2 on rate limit, 1 if the
-# search itself failed (caller should treat that as "unknown" and avoid creating a duplicate).
+# lookup itself failed (caller should treat that as "unknown" and avoid creating a duplicate).
 find_open_notification_issue() {
     local repo="$1"
-    local title_words="$2"
+    local title_phrase="$2"
 
-    local issues
-    issues=$(gh_api_safe "https://api.github.com/search/issues?q=repo:$repo+state:open+in:title+${title_words}")
-    local api_exit_code=$?
-    if [[ "$api_exit_code" -eq 2 ]]; then
-        return 2
-    elif [[ "$api_exit_code" -ne 0 ]] || [[ "$issues" == "RATE_LIMIT_ERROR:"* ]] || ! echo "$issues" | jq -e . >/dev/null 2>&1; then
-        return 1
-    fi
-    echo "$issues" | jq -r '.items[] | .number' 2>/dev/null | head -1
+    local page=1
+    while [[ $page -le 10 ]]; do
+        local issues
+        issues=$(gh_api_safe "https://api.github.com/repos/$repo/issues?state=open&per_page=100&page=$page")
+        local api_exit_code=$?
+        if [[ "$api_exit_code" -eq 2 ]]; then
+            return 2
+        elif [[ "$api_exit_code" -ne 0 ]] || [[ "$issues" == "RATE_LIMIT_ERROR:"* ]] || ! echo "$issues" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            return 1
+        fi
+
+        local match
+        match=$(echo "$issues" | jq -r --arg phrase "$title_phrase" \
+            '[.[] | select(has("pull_request") | not) | select(.title | contains($phrase))][0].number // empty')
+        if [[ -n "$match" ]]; then
+            echo "$match"
+            return 0
+        fi
+
+        # Fewer than a full page means there are no more issues
+        if [[ $(echo "$issues" | jq 'length') -lt 100 ]]; then
+            return 0
+        fi
+        page=$((page + 1))
+    done
 }
 
-# Close any open notification issue matching title_words, if one exists.
+# Close any open notification issue whose title contains title_phrase, if one exists.
 # Returns 2 on rate limit (caller should stop processing this repo).
 close_resolved_notification() {
     local repo="$1"
-    local title_words="$2"
+    local title_phrase="$2"
     local dry_run_stub="$3"
     local close_comment="$4"
 
@@ -515,7 +533,7 @@ close_resolved_notification() {
             open_issue="456"
         fi
     else
-        open_issue=$(find_open_notification_issue "$repo" "$title_words")
+        open_issue=$(find_open_notification_issue "$repo" "$title_phrase")
         local search_exit_code=$?
         if [[ "$search_exit_code" -eq 2 ]]; then
             echo "  ⚠️  Rate limit reached while searching for open issues."
@@ -745,7 +763,7 @@ handle_repo_with_tests() {
 
     # A "tests" workflow now exists (enabled or disabled), so any earlier "missing test
     # workflow" notification is resolved regardless of which branch below we take.
-    close_resolved_notification "$repo" "$NO_TESTS_TITLE_QUERY" "has-no-tests-open-issue" \
+    close_resolved_notification "$repo" "$NO_TESTS_TITLE_PHRASE" "has-no-tests-open-issue" \
         "✅ A test workflow now exists for this add-on. Closing this notification." || return 2
 
     if workflows_has_disabled_tests "$workflows"; then
@@ -764,7 +782,7 @@ handle_repo_with_tests() {
                 existing_issue="123"
             fi
         else
-            existing_issue=$(find_open_notification_issue "$repo" "$DISABLED_TITLE_QUERY")
+            existing_issue=$(find_open_notification_issue "$repo" "$DISABLED_TITLE_PHRASE")
             local search_exit_code=$?
             if [[ "$search_exit_code" -eq 2 ]]; then
                 echo "  ⚠️  Rate limit reached while searching for issues."
@@ -879,7 +897,7 @@ EOF
         REPORT_OK+=("$repo")
         echo "✅ OK"
 
-        close_resolved_notification "$repo" "$DISABLED_TITLE_QUERY" "has-open-issue" \
+        close_resolved_notification "$repo" "$DISABLED_TITLE_PHRASE" "has-open-issue" \
             "✅ Test workflows are now active. Closing this notification." || return 2
     fi
 }
@@ -907,7 +925,7 @@ handle_repo_without_tests() {
             existing_issue="789"
         fi
     else
-        existing_issue=$(find_open_notification_issue "$repo" "$NO_TESTS_TITLE_QUERY")
+        existing_issue=$(find_open_notification_issue "$repo" "$NO_TESTS_TITLE_PHRASE")
         local search_exit_code=$?
         if [[ "$search_exit_code" -eq 2 ]]; then
             echo "  ⚠️  Rate limit reached while searching for issues."
@@ -1009,6 +1027,31 @@ EOF
             echo "  🔔 Would create notification issue"
         fi
     fi
+}
+
+# Sleep until the GitHub rate limit has likely reset. If the core quota is exhausted, wait for
+# its reset time; otherwise this was a secondary (abuse) rate limit, so back off for a minute.
+wait_for_rate_limit_reset() {
+    local rate_json
+    rate_json=$(curl -s -H "Authorization: token $GITHUB_TOKEN" "https://api.github.com/rate_limit")
+    local remaining reset now wait_seconds
+    remaining=$(echo "$rate_json" | jq -r '.resources.core.remaining // empty' 2>/dev/null)
+    reset=$(echo "$rate_json" | jq -r '.resources.core.reset // empty' 2>/dev/null)
+    now=$(date +%s)
+
+    if [[ "$remaining" =~ ^[0-9]+$ ]]; then
+        RATE_LIMIT_REMAINING="$remaining"
+    fi
+
+    if [[ "$remaining" =~ ^[0-9]+$ && "$remaining" -lt 10 && "$reset" =~ ^[0-9]+$ ]]; then
+        wait_seconds=$((reset - now + 5))
+        [[ $wait_seconds -lt 5 ]] && wait_seconds=5
+        echo "  ⏳ Core rate limit exhausted ($remaining left); waiting ${wait_seconds}s until it resets at $(date -r "$reset" +%H:%M:%S 2>/dev/null || date -d "@$reset" +%H:%M:%S)..."
+    else
+        wait_seconds=$SECONDARY_RATE_LIMIT_WAIT
+        echo "  ⏳ Rate limited (core remaining: ${remaining:-unknown}); waiting ${wait_seconds}s before retrying..."
+    fi
+    sleep "$wait_seconds"
 }
 
 # Process a single repository with error handling
@@ -1124,9 +1167,20 @@ notify_about_disabled_workflows() {
 
     echo -n "[$repo_num/$(( ${#unique_repos[@]} ))] Checking $repo (https://github.com/$repo)... "
 
-    # Wrap the repository processing in error handling
+    # Wrap the repository processing in error handling; on a rate limit, wait for it to
+    # reset and retry the same repository rather than giving up on the run.
     local process_exit_code=0
-    process_repo "$repo" || process_exit_code=$?
+    local attempt=1
+    while true; do
+        process_exit_code=0
+        process_repo "$repo" || process_exit_code=$?
+        if [[ "$process_exit_code" -ne 2 ]] || [[ $attempt -ge $MAX_RATE_LIMIT_RETRIES ]]; then
+            break
+        fi
+        wait_for_rate_limit_reset
+        attempt=$((attempt + 1))
+        echo -n "[$repo_num/$(( ${#unique_repos[@]} ))] Retrying $repo (attempt $attempt/$MAX_RATE_LIMIT_RETRIES)... "
+    done
     if [[ "$process_exit_code" -eq 2 ]]; then
         rate_limit_hit=true
         local next_repo_num=$((repo_num))
@@ -1136,9 +1190,9 @@ notify_about_disabled_workflows() {
         echo "   Processed $((repo_num - START_REPO)) of $((${#unique_repos[@]} - START_REPO + 1)) repositories in this run."
         echo ""
         echo "   To resume from this repository, run:"
-        echo "   $0 --github-token=<token> --start-repo=${next_repo_num}"
+        echo "   $0 --github-token=\$(gh auth token) --start-repo=${next_repo_num}"
         echo "   or:"
-        echo "   $0 --github-token=<token> --start-repo=${repo}"
+        echo "   $0 --github-token=\$(gh auth token) --start-repo=${repo}"
         break
     elif [[ "$process_exit_code" -ne 0 ]]; then
         REPORT_ERRORS+=("$repo")

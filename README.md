@@ -61,17 +61,17 @@ Notifies repository owners when their test workflows are disabled. Uses GitHub i
 
 Test without taking action:
 ```bash
-./notify-addon-owners.sh --github-token=<token> --dry-run
+./notify-addon-owners.sh --github-token=$(gh auth token) --dry-run
 ```
 
 Basic usage:
 ```bash
-./notify-addon-owners.sh --github-token=<token> --org=ddev
+./notify-addon-owners.sh --github-token=$(gh auth token) --org=ddev
 ```
 
 Test specific owner's repositories:
 ```bash
-./notify-addon-owners.sh --github-token=<token> --org=myusername --dry-run
+./notify-addon-owners.sh --github-token=$(gh auth token) --org=myusername --dry-run
 ```
 
 ### Options
@@ -151,10 +151,10 @@ Use the `ddev-test` organization which contains repositories with disabled workf
 
 ```bash
 # Dry run to see what would be done
-./notify-addon-owners.sh --github-token=<token> --org=ddev-test --dry-run
+./notify-addon-owners.sh --github-token=$(gh auth token) --org=ddev-test --dry-run
 
 # Real run (will create issues if needed)
-./notify-addon-owners.sh --github-token=<token> --org=ddev-test
+./notify-addon-owners.sh --github-token=$(gh auth token) --org=ddev-test
 ```
 
 #### Testing Notification Timing
@@ -162,10 +162,10 @@ To test the notification timing without waiting for the default intervals:
 
 ```bash
 # Set notification interval to 0 days for immediate re-notification
-NOTIFICATION_INTERVAL_DAYS=0 ./notify-addon-owners.sh --github-token=<token> --org=ddev-test --dry-run
+NOTIFICATION_INTERVAL_DAYS=0 ./notify-addon-owners.sh --github-token=$(gh auth token) --org=ddev-test --dry-run
 
 # Set cooldown period to 0 days to test immediate re-notification after closure
-RENOTIFICATION_COOLDOWN_DAYS=0 ./notify-addon-owners.sh --github-token=<token> --org=ddev-test --dry-run
+RENOTIFICATION_COOLDOWN_DAYS=0 ./notify-addon-owners.sh --github-token=$(gh auth token) --org=ddev-test --dry-run
 ```
 
 #### Testing with Specific Repositories
@@ -173,7 +173,7 @@ Test with a specific repository:
 
 ```bash
 # Test a single repository
-./notify-addon-owners.sh --github-token=<token> --additional-github-repos="owner/repo" --dry-run
+./notify-addon-owners.sh --github-token=$(gh auth token) --additional-github-repos="owner/repo" --dry-run
 ```
 
 #### Testing Issue Management
@@ -187,7 +187,7 @@ To test issue creation and closing behavior:
 Use bash debug mode to troubleshoot issues:
 
 ```bash
-bash -x ./notify-addon-owners.sh --github-token=<token> --org=ddev-test --dry-run
+bash -x ./notify-addon-owners.sh --github-token=$(gh auth token) --org=ddev-test --dry-run
 ```
 
 ### GitHub Token Requirements
